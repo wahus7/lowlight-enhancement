@@ -17,7 +17,7 @@ for (const [w, h] of [[32, 24], [16, 48], [48, 16]]) {
     rgba[i + 3] = 255;
   }
   messages.length = 0;
-  self.onmessage({ data: { type: "process", id: 1, rgba, w, h, params: { gamma: 0.5, denoiseH: 0.18, postH: 0.05 } } });
+  self.onmessage({ data: { type: "process", id: 1, rgba, w, h, params: { gamma: 0.8, denoiseH: 0.18, postH: 0.02 } } });
   assert.equal(messages[0].type, "inputMetrics");
   assert.equal(messages.at(-1).type, "allDone");
   const results = messages.filter((message) => message.type === "methodDone");

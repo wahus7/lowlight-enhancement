@@ -750,11 +750,11 @@ self.onmessage = function (e) {
           enhanceRetinex(img, {
             mode: "guided",
             denoise: true,
-            gamma: params.gamma ?? 0.5,
+            gamma: params.gamma ?? 0.8,
             r: params.r ?? 15,
             eps: 1e-3,
             denoiseH: params.denoiseH ?? 0.18,
-            postH: params.postH ?? 0.05,
+            postH: params.postH ?? 0.02,
           }),
       },
     ];

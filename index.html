@@ -57,16 +57,16 @@
 
       <div class="control-group sliders">
         <label class="slider-item" title="本文方法光照压缩指数 gamma">
-          <span>Gamma <strong id="valGamma">0.50</strong></span>
-          <input id="paramGamma" type="range" min="0.30" max="0.80" step="0.05" value="0.50" />
+          <span>Gamma <strong id="valGamma">0.80</strong></span>
+          <input id="paramGamma" type="range" min="0.30" max="1.00" step="0.05" value="0.80" />
         </label>
         <label class="slider-item" title="反射层暗部加权 NLM 去噪强度 h">
           <span>去噪 h <strong id="valDenoise">0.18</strong></span>
           <input id="paramDenoise" type="range" min="0.00" max="0.24" step="0.02" value="0.18" />
         </label>
         <label class="slider-item" title="输出端后处理轻度 NLM 强度">
-          <span>后处理 <strong id="valPost">0.05</strong></span>
-          <input id="paramPost" type="range" min="0.00" max="0.10" step="0.01" value="0.05" />
+          <span>后处理 <strong id="valPost">0.02</strong></span>
+          <input id="paramPost" type="range" min="0.00" max="0.10" step="0.01" value="0.02" />
         </label>
         <button id="btnRerun" class="btn btn-icon" title="按当前参数重新计算" disabled>
           <i data-lucide="refresh-cw"></i>
