@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>低照度图像增强对比工作台</title>
+  <link rel="stylesheet" href="style.css" />
+  <script src="icons.js" defer></script>
+  <script src="samples.js" defer></script>
+  <script src="worker.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <i data-lucide="sun-moon" class="brand-icon"></i>
+      <h1>低照度图像增强对比</h1>
+      <span class="badge">第六组 · 浏览器端实时计算</span>
+    </div>
+    <div class="top-actions">
+      <label class="btn btn-primary" for="fileInput">
+        <i data-lucide="upload"></i>
+        <span>上传图片</span>
+      </label>
+      <input id="fileInput" type="file" accept="image/*" hidden />
+      <button id="btnSynthesize" class="btn btn-secondary" title="将当前图片合成暗光噪声退化输入" disabled>
+        <i data-lucide="moon"></i>
+        <span>合成暗光输入</span>
+      </button>
+      <button id="btnDownloadOurs" class="btn btn-secondary" title="下载本文方法增强结果" disabled>
+        <i data-lucide="download"></i>
+        <span>下载 Ours</span>
+      </button>
+    </div>
+  </header>
+
+  <section class="control-band">
+    <div class="control-inner">
+      <div class="control-group">
+        <span class="group-label">样例</span>
+        <div class="sample-pills" id="samplePills">
+          <button class="pill active" data-src="samples/sample_p2.jpg" data-name="夜景样例 A">夜景 A</button>
+          <button class="pill" data-src="samples/sample_p9.jpg" data-name="夜景样例 B">夜景 B</button>
+          <button class="pill" data-src="samples/sample_p6.jpg" data-name="暗光样例 C">暗光 C</button>
+          <button class="pill" data-src="samples/sample_day.jpg" data-name="白天原图" data-synth="1">白天转暗光</button>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <span class="group-label">最大边长</span>
+        <div class="segmented" id="resControl">
+          <button class="seg-btn active" data-max="480">480px</button>
+          <button class="seg-btn" data-max="640">640px</button>
+          <button class="seg-btn" data-max="960">960px</button>
+        </div>
+      </div>
+
+      <div class="control-group sliders">
+        <label class="slider-item" title="本文方法光照压缩指数 gamma">
+          <span>Gamma <strong id="valGamma">0.50</strong></span>
+          <input id="paramGamma" type="range" min="0.30" max="0.80" step="0.05" value="0.50" />
+        </label>
+        <label class="slider-item" title="反射层暗部加权 NLM 去噪强度 h">
+          <span>去噪 h <strong id="valDenoise">0.18</strong></span>
+          <input id="paramDenoise" type="range" min="0.00" max="0.24" step="0.02" value="0.18" />
+        </label>
+        <label class="slider-item" title="输出端后处理轻度 NLM 强度">
+          <span>后处理 <strong id="valPost">0.05</strong></span>
+          <input id="paramPost" type="range" min="0.00" max="0.10" step="0.01" value="0.05" />
+        </label>
+        <button id="btnRerun" class="btn btn-icon" title="按当前参数重新计算" disabled>
+          <i data-lucide="refresh-cw"></i>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <div id="dropZone" class="drop-overlay" aria-hidden="true">
+      <div class="drop-box">
+        <i data-lucide="image-plus"></i>
+        <span>松开鼠标加载图片</span>
+      </div>
+    </div>
+
+    <div class="status-bar">
+      <div class="status-left">
+        <span id="statusDot" class="dot"></span>
+        <span id="statusText" role="status" aria-live="polite">准备就绪</span>
+      </div>
+      <div class="status-right" id="imageMeta">-</div>
+    </div>
+
+    <section class="grid" id="resultsGrid">
+      <!-- Cards populated by app.js -->
+    </section>
+
+    <section class="metrics-section">
+      <div class="section-head">
+        <h2>无参考指标汇总</h2>
+        <span class="muted">亮度均值 / 高通噪声估计 (越低越干净) / 平均梯度 (细节锐度)</span>
+      </div>
+      <div class="table-wrap">
+        <table class="metrics-table">
+          <thead>
+            <tr>
+              <th>方法</th>
+              <th>亮度</th>
+              <th>噪声 ↓</th>
+              <th>梯度</th>
+              <th>耗时</th>
+            </tr>
+          </thead>
+          <tbody id="metricsBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <div id="compareModal" class="modal" hidden>
+    <div class="modal-backdrop" id="modalBackdrop"></div>
+    <div class="modal-panel" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <div>
+          <h3 id="modalTitle">对比查看</h3>
+          <span id="modalSub" class="muted"></span>
+        </div>
+        <div class="modal-actions">
+          <button id="modalDownload" class="btn btn-secondary">
+            <i data-lucide="download"></i>
+            <span>保存该结果</span>
+          </button>
+          <button id="modalClose" class="btn btn-icon" title="关闭">
+            <i data-lucide="x"></i>
+          </button>
+        </div>
+      </div>
+      <div class="split-stage" id="splitStage">
+        <canvas id="splitAfter"></canvas>
+        <div class="split-before-wrap" id="splitBeforeWrap">
+          <canvas id="splitBefore"></canvas>
+        </div>
+        <div class="split-divider" id="splitDivider">
+          <div class="split-handle"><i data-lucide="move-horizontal"></i></div>
+        </div>
+        <span class="stage-tag tag-left">原图输入</span>
+        <span class="stage-tag tag-right" id="splitTagRight">处理结果</span>
+      </div>
+      <input id="splitRange" class="split-range" type="range" min="0" max="100" value="50" />
+    </div>
+  </div>
+</body>
+</html>
