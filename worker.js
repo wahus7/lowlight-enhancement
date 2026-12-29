@@ -1,12 +1,13 @@
 function enhancementWorkerMain() {
 /* Low-light image enhancement Web Worker
- * Faithful browser port of lowlight_core.py:
+ * Faithful browser port of the new project version's lowlight_core.py:
  *   - gamma
  *   - he (histogram equalization on luma, color-ratio preserving)
  *   - clahe (8x8 tiled adaptive histogram equalization on luma)
  *   - retinex_smooth (gaussian illumination, no denoise)
  *   - retinex_guided (guided-filter illumination, no denoise)
- *   - ours (guided-filter illumination + dark-weighted NLM + post NLM)
+ *   - zerodcepp (official pretrained Zero-DCE++, pure JavaScript inference)
+ *   - ours (guided-filter illumination + dark-weighted NLM + adaptive post NLM)
  *   - synthesize (I = R * L + noise for daytime photos)
  */
 
@@ -570,6 +571,207 @@ function enhanceRetinex(img, opts = {}) {
   return out;
 }
 
+// ---------------------------------------------------------------- Zero-DCE++
+// Pure JavaScript port of lowlight/src/zerodcepp_numpy.py. The network predicts
+// a 3-channel quadratic curve map at 1/12 resolution, then applies it eight times.
+
+let zdppWeightCache = null;
+
+function decodeFloat32Base64(text) {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new Float32Array(bytes.buffer);
+}
+
+function getZeroDCEWeights() {
+  if (zdppWeightCache) return zdppWeightCache;
+  if (typeof ZDPP_WEIGHTS_B64 === "undefined") {
+    throw new Error("Zero-DCE++ 权重未加载");
+  }
+  const weights = {};
+  for (const [name, encoded] of Object.entries(ZDPP_WEIGHTS_B64)) {
+    weights[name] = decodeFloat32Base64(encoded);
+  }
+  zdppWeightCache = weights;
+  return weights;
+}
+
+// Bilinear resize (align_corners=False) for planar (C, H, W) Float32 data.
+function zeroDCEBilinear(src, channels, inH, inW, outH, outW) {
+  const out = new Float32Array(channels * outH * outW);
+  if (inH === outH && inW === outW) {
+    out.set(src);
+    return out;
+  }
+  const y0s = new Int32Array(outH);
+  const y1s = new Int32Array(outH);
+  const tys = new Float32Array(outH);
+  const x0s = new Int32Array(outW);
+  const x1s = new Int32Array(outW);
+  const txs = new Float32Array(outW);
+  const scaleY = inH / outH;
+  const scaleX = inW / outW;
+
+  for (let y = 0; y < outH; y++) {
+    let fy = (y + 0.5) * scaleY - 0.5;
+    if (fy < 0) fy = 0;
+    else if (fy > inH - 1) fy = inH - 1;
+    const y0 = Math.floor(fy);
+    y0s[y] = y0;
+    y1s[y] = Math.min(y0 + 1, inH - 1);
+    tys[y] = fy - y0;
+  }
+  for (let x = 0; x < outW; x++) {
+    let fx = (x + 0.5) * scaleX - 0.5;
+    if (fx < 0) fx = 0;
+    else if (fx > inW - 1) fx = inW - 1;
+    const x0 = Math.floor(fx);
+    x0s[x] = x0;
+    x1s[x] = Math.min(x0 + 1, inW - 1);
+    txs[x] = fx - x0;
+  }
+
+  const inPlane = inH * inW;
+  const outPlane = outH * outW;
+  for (let c = 0; c < channels; c++) {
+    const srcBase = c * inPlane;
+    const dstBase = c * outPlane;
+    for (let y = 0; y < outH; y++) {
+      const top = srcBase + y0s[y] * inW;
+      const bot = srcBase + y1s[y] * inW;
+      const ty = tys[y];
+      const row = dstBase + y * outW;
+      for (let x = 0; x < outW; x++) {
+        const x0 = x0s[x];
+        const x1 = x1s[x];
+        const tx = txs[x];
+        const upper = src[top + x0] * (1 - tx) + src[top + x1] * tx;
+        const lower = src[bot + x0] * (1 - tx) + src[bot + x1] * tx;
+        out[row + x] = upper * (1 - ty) + lower * ty;
+      }
+    }
+  }
+  return out;
+}
+
+function zeroDCEConv(input, weights, name, applyRelu) {
+  const { data: src, c: inC, h, w } = input;
+  const dw = weights[name + ".depth_conv.weight"];
+  const db = weights[name + ".depth_conv.bias"];
+  const pw = weights[name + ".point_conv.weight"];
+  const pb = weights[name + ".point_conv.bias"];
+  const n = h * w;
+  const outC = pb.length;
+  const depth = new Float32Array(inC * n);
+
+  // Depthwise 3x3 convolution, zero padding.
+  for (let ch = 0; ch < inC; ch++) {
+    const srcBase = ch * n;
+    const wBase = ch * 9;
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        let acc = db[ch];
+        for (let ky = 0; ky < 3; ky++) {
+          const yy = y + ky - 1;
+          if (yy < 0 || yy >= h) continue;
+          for (let kx = 0; kx < 3; kx++) {
+            const xx = x + kx - 1;
+            if (xx < 0 || xx >= w) continue;
+            acc += src[srcBase + yy * w + xx] * dw[wBase + ky * 3 + kx];
+          }
+        }
+        depth[srcBase + row + x] = acc;
+      }
+    }
+  }
+
+  // Pointwise 1x1 convolution.
+  const out = new Float32Array(outC * n);
+  for (let k = 0; k < outC; k++) {
+    const dstBase = k * n;
+    const wBase = k * inC;
+    for (let i = 0; i < n; i++) {
+      let acc = pb[k];
+      for (let ch = 0; ch < inC; ch++) {
+        acc += pw[wBase + ch] * depth[ch * n + i];
+      }
+      out[dstBase + i] = applyRelu && acc < 0 ? 0 : acc;
+    }
+  }
+  return { data: out, c: outC, h, w };
+}
+
+function zeroDCEConcat(a, b) {
+  const out = new Float32Array((a.c + b.c) * a.h * a.w);
+  out.set(a.data, 0);
+  out.set(b.data, a.c * a.h * a.w);
+  return { data: out, c: a.c + b.c, h: a.h, w: a.w };
+}
+
+function enhanceZeroDCE(img) {
+  const weights = getZeroDCEWeights();
+  const outW = img.w;
+  const outH = img.h;
+  const factor = 12;
+  const H = Math.ceil(outH / factor) * factor;
+  const W = Math.ceil(outW / factor) * factor;
+
+  // Edge padding to a multiple of 12, matching zerodcepp_numpy.enhance().
+  const channels = [img.r, img.g, img.b];
+  const padded = new Float32Array(3 * H * W);
+  for (let c = 0; c < 3; c++) {
+    const src = channels[c];
+    const base = c * H * W;
+    for (let y = 0; y < H; y++) {
+      const sy = Math.min(y, outH - 1);
+      const srcRow = sy * outW;
+      const dstRow = base + y * W;
+      for (let x = 0; x < W; x++) {
+        padded[dstRow + x] = src[srcRow + Math.min(x, outW - 1)];
+      }
+    }
+  }
+
+  const downH = H / factor;
+  const downW = W / factor;
+  const downData = zeroDCEBilinear(padded, 3, H, W, downH, downW);
+  const down = { data: downData, c: 3, h: downH, w: downW };
+  const x1 = zeroDCEConv(down, weights, "e_conv1", true);
+  const x2 = zeroDCEConv(x1, weights, "e_conv2", true);
+  const x3 = zeroDCEConv(x2, weights, "e_conv3", true);
+  const x4 = zeroDCEConv(x3, weights, "e_conv4", true);
+  const x5 = zeroDCEConv(zeroDCEConcat(x3, x4), weights, "e_conv5", true);
+  const x6 = zeroDCEConv(zeroDCEConcat(x2, x5), weights, "e_conv6", true);
+  const curve = zeroDCEConv(zeroDCEConcat(x1, x6), weights, "e_conv7", false);
+  for (let i = 0; i < curve.data.length; i++) curve.data[i] = Math.tanh(curve.data[i]);
+
+  const up = zeroDCEBilinear(curve.data, 3, downH, downW, H, W);
+  const out = new Float32Array(padded);
+  // LE(x) = x + alpha * (x^2 - x), repeated eight times with the same curve map.
+  for (let iteration = 0; iteration < 8; iteration++) {
+    for (let i = 0; i < out.length; i++) {
+      const value = out[i];
+      out[i] = value + up[i] * (value * value - value);
+    }
+  }
+
+  const n = outW * outH;
+  const r = new Float32Array(n);
+  const g = new Float32Array(n);
+  const b = new Float32Array(n);
+  for (let y = 0; y < outH; y++) {
+    for (let x = 0; x < outW; x++) {
+      const di = y * outW + x;
+      r[di] = clamp01(out[y * W + x]);
+      g[di] = clamp01(out[H * W + y * W + x]);
+      b[di] = clamp01(out[2 * H * W + y * W + x]);
+    }
+  }
+  return { r, g, b, w: outW, h: outH };
+}
+
 // Synthesize low-light degradation (for turning a normal photo into a dark test input)
 function synthesizeLowLight(img, seed = 42) {
   let state = seed >>> 0;
@@ -709,6 +911,11 @@ self.onmessage = function (e) {
 
     const inputMetrics = computeMetrics(img);
     self.postMessage({ type: "inputMetrics", id, metrics: inputMetrics });
+    const adaptivePost = params.adaptivePost !== false;
+    const noiseThreshold = params.noiseThreshold ?? 0.03;
+    const postH = adaptivePost && inputMetrics.noise < noiseThreshold
+      ? 0
+      : (params.postH ?? 0.05);
 
     const pipeline = [
       {
@@ -745,16 +952,20 @@ self.onmessage = function (e) {
           }),
       },
       {
+        key: "zerodcepp",
+        fn: () => enhanceZeroDCE(img),
+      },
+      {
         key: "ours",
         fn: () =>
           enhanceRetinex(img, {
             mode: "guided",
             denoise: true,
-            gamma: params.gamma ?? 0.8,
+            gamma: params.gamma ?? 0.5,
             r: params.r ?? 15,
             eps: 1e-3,
             denoiseH: params.denoiseH ?? 0.18,
-            postH: params.postH ?? 0.02,
+            postH,
           }),
       },
     ];
@@ -789,7 +1000,10 @@ self.onmessage = function (e) {
 // A Blob worker also works when index.html is opened directly via file://.
 if (typeof window !== "undefined") {
   window.createEnhancementWorker = function () {
-    const url = URL.createObjectURL(new Blob(["(" + enhancementWorkerMain.toString() + ")()"], { type: "text/javascript" }));
+    const source =
+      "var ZDPP_WEIGHTS_B64 = " + JSON.stringify(window.ZDPP_WEIGHTS_B64 || {}) + ";\n" +
+      "(" + enhancementWorkerMain.toString() + ")();";
+    const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
     try {
       return new Worker(url);
     } finally {

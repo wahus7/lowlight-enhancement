@@ -1,14 +1,36 @@
 "use strict";
 
-const METHODS = [
-  { key: "input", title: "原始输入（暗光）", tag: "原图", isInput: true },
-  { key: "ours", title: "本文方法（Ours）", tag: "引导+暗部NLM", isOurs: true },
-  { key: "gamma", title: "直接 Gamma (0.45)", tag: "全局提亮" },
-  { key: "he", title: "直方图均衡（HE）", tag: "全局均衡" },
-  { key: "clahe", title: "CLAHE", tag: "局部自适应" },
-  { key: "retinex_smooth", title: "Retinex（高斯光照）", tag: "无去噪" },
-  { key: "retinex_guided", title: "Retinex（引导光照）", tag: "无去噪" },
+const GROUPS = [
+  {
+    key: "traditional",
+    title: "传统图像处理",
+    desc: "Gamma · HE · CLAHE · Retinex（高斯 / 引导）",
+  },
+  {
+    key: "neural",
+    title: "神经网络",
+    desc: "官方预训练权重，仅推理",
+  },
+  {
+    key: "ours",
+    title: "我们的方法",
+    desc: "引导滤波 + 暗部加权去噪 + 自适应后处理",
+  },
 ];
+
+const METHODS = [
+  { key: "input", group: "input", title: "原始输入（暗光）", tag: "原图", isInput: true },
+  { key: "gamma", group: "traditional", title: "直接 Gamma (0.45)", tag: "全局提亮" },
+  { key: "he", group: "traditional", title: "直方图均衡（HE）", tag: "全局均衡" },
+  { key: "clahe", group: "traditional", title: "CLAHE", tag: "局部自适应" },
+  { key: "retinex_smooth", group: "traditional", title: "Retinex（高斯光照）", tag: "无去噪" },
+  { key: "retinex_guided", group: "traditional", title: "Retinex（引导光照）", tag: "无去噪" },
+  { key: "zerodcepp", group: "neural", title: "Zero-DCE++（预训练）", tag: "仅推理" },
+  { key: "retinexformer", group: "neural", title: "Retinexformer（预训练）", tag: "仅推理" },
+  { key: "ours", group: "ours", title: "本文方法（Ours）", tag: "引导+暗部NLM", isOurs: true },
+];
+
+const TOTAL_METHODS = METHODS.filter((method) => !method.isInput).length;
 
 const state = {
   worker: null,
@@ -22,6 +44,12 @@ const state = {
   modalKey: null,
   loadId: 0,
   inputLabel: "",
+  errors: {},
+  workerFinished: false,
+  rfFinished: false,
+  rfSession: null,
+  rfSessionPromise: null,
+  rfQueue: Promise.resolve(),
 };
 
 const els = {
@@ -40,7 +68,7 @@ const els = {
   statusDot: document.getElementById("statusDot"),
   statusText: document.getElementById("statusText"),
   imageMeta: document.getElementById("imageMeta"),
-  resultsGrid: document.getElementById("resultsGrid"),
+  resultsRoot: document.getElementById("resultsRoot"),
   metricsBody: document.getElementById("metricsBody"),
   dropZone: document.getElementById("dropZone"),
   compareModal: document.getElementById("compareModal"),
@@ -101,57 +129,84 @@ function setStatus(text, busy) {
   els.btnSynthesize.disabled = busy || !state.currentInput;
 }
 
+function createMethodCard(m) {
+  const card = document.createElement("article");
+  card.className = "card" + (m.isOurs ? " is-ours" : "") + (m.isInput ? " is-input" : "");
+  card.dataset.key = m.key;
+
+  const tagClass = m.isOurs ? "tag tag-ours" : "tag tag-input";
+  card.innerHTML = `
+    <div class="card-head">
+      <div class="card-title-wrap">
+        <span class="card-title" title="${m.title}">${m.title}</span>
+        <span class="${tagClass}">${m.tag}</span>
+      </div>
+      <div class="card-tools">
+        ${m.isInput ? "" : `
+          <button class="mini-btn" data-action="compare" title="滑动对比原图">
+            <i data-lucide="columns-2"></i>
+          </button>
+          <button class="mini-btn" data-action="download" title="下载结果 PNG">
+            <i data-lucide="download"></i>
+          </button>
+        `}
+      </div>
+    </div>
+    <div class="canvas-box" data-action="${m.isInput ? "" : "compare"}">
+      <canvas id="canvas-${m.key}"></canvas>
+      <div class="card-loading" id="loading-${m.key}" hidden>计算中...</div>
+    </div>
+    <div class="card-foot">
+      <div class="card-metrics" id="metrics-${m.key}">
+        <span>亮度 <b>-</b></span>
+        <span>噪声 <b>-</b></span>
+        <span>梯度 <b>-</b></span>
+      </div>
+      <span id="time-${m.key}">-</span>
+    </div>
+  `;
+
+  card.addEventListener("click", (e) => {
+    const target = e.target.closest("[data-action]");
+    if (!target) return;
+    const action = target.dataset.action;
+    if (action === "compare" && state.results[m.key]) {
+      openCompareModal(m.key);
+    } else if (action === "download" && state.results[m.key]) {
+      downloadResult(m.key);
+    }
+  });
+  return card;
+}
+
 function buildCards() {
-  els.resultsGrid.innerHTML = "";
-  for (const m of METHODS) {
-    const card = document.createElement("article");
-    card.className = "card" + (m.isOurs ? " is-ours" : "") + (m.isInput ? " is-input" : "");
-    card.dataset.key = m.key;
+  els.resultsRoot.innerHTML = "";
 
-    const tagClass = m.isOurs ? "tag tag-ours" : "tag tag-input";
-    card.innerHTML = `
-      <div class="card-head">
-        <div class="card-title-wrap">
-          <span class="card-title">${m.title}</span>
-          <span class="${tagClass}">${m.tag}</span>
-        </div>
-        <div class="card-tools">
-          ${m.isInput ? "" : `
-            <button class="mini-btn" data-action="compare" title="滑动对比原图">
-              <i data-lucide="columns-2"></i>
-            </button>
-            <button class="mini-btn" data-action="download" title="下载结果 PNG">
-              <i data-lucide="download"></i>
-            </button>
-          `}
-        </div>
+  const inputGrid = document.createElement("div");
+  inputGrid.className = "grid input-grid";
+  inputGrid.appendChild(createMethodCard(METHODS.find((method) => method.isInput)));
+  els.resultsRoot.appendChild(inputGrid);
+
+  for (const group of GROUPS) {
+    const items = METHODS.filter((method) => method.group === group.key);
+    const section = document.createElement("section");
+    section.className = "method-section";
+    section.dataset.group = group.key;
+
+    const head = document.createElement("div");
+    head.className = "section-head group-head";
+    head.innerHTML = `
+      <div class="group-title-wrap">
+        <h2>${group.title}</h2>
+        <span class="muted">${group.desc}</span>
       </div>
-      <div class="canvas-box" data-action="${m.isInput ? "" : "compare"}">
-        <canvas id="canvas-${m.key}"></canvas>
-        <div class="card-loading" id="loading-${m.key}" hidden>计算中...</div>
-      </div>
-      <div class="card-foot">
-        <div class="card-metrics" id="metrics-${m.key}">
-          <span>亮度 <b>-</b></span>
-          <span>噪声 <b>-</b></span>
-          <span>梯度 <b>-</b></span>
-        </div>
-        <span id="time-${m.key}">-</span>
-      </div>
+      <span class="group-count">${items.length} 种</span>
     `;
-
-    card.addEventListener("click", (e) => {
-      const target = e.target.closest("[data-action]");
-      if (!target) return;
-      const action = target.dataset.action;
-      if (action === "compare" && state.results[m.key]) {
-        openCompareModal(m.key);
-      } else if (action === "download" && state.results[m.key]) {
-        downloadResult(m.key);
-      }
-    });
-
-    els.resultsGrid.appendChild(card);
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    for (const method of items) grid.appendChild(createMethodCard(method));
+    section.append(head, grid);
+    els.resultsRoot.appendChild(section);
   }
   initIcons();
 }
@@ -180,20 +235,29 @@ function renderMetricsTable() {
     .map((m) => state.results[m.key].metrics.noise);
   const minNoise = doneNoise.length ? Math.min(...doneNoise) : null;
 
-  els.metricsBody.innerHTML = METHODS.map((m) => {
+  const rowFor = (m) => {
     const rec = state.results[m.key];
     const met = rec?.metrics;
     const isBestNoise = !m.isInput && met && minNoise !== null && Math.abs(met.noise - minNoise) < 1e-6;
+    const errored = Boolean(state.errors[m.key]);
+    const elapsed = m.isInput ? "-" : rec?.elapsedMs != null ? rec.elapsedMs + " ms" : errored ? "不可用" : "...";
     return `
       <tr class="${m.isOurs ? "row-ours" : ""}">
         <td>${m.title}</td>
         <td>${met ? met.brightness.toFixed(3) : "-"}</td>
         <td class="${isBestNoise ? "best-val" : ""}">${met ? met.noise.toFixed(4) : "-"}</td>
         <td>${met ? met.grad.toFixed(4) : "-"}</td>
-        <td>${m.isInput ? "-" : rec?.elapsedMs != null ? rec.elapsedMs + " ms" : "..."}</td>
+        <td>${elapsed}</td>
       </tr>
     `;
-  }).join("");
+  };
+
+  let html = rowFor(METHODS.find((method) => method.isInput));
+  for (const group of GROUPS) {
+    html += `<tr class="metrics-group-row"><td colspan="5">${group.title}</td></tr>`;
+    html += METHODS.filter((method) => method.group === group.key).map(rowFor).join("");
+  }
+  els.metricsBody.innerHTML = html;
 }
 
 function getParams() {
@@ -201,9 +265,247 @@ function getParams() {
     gamma: parseFloat(els.paramGamma.value),
     denoiseH: parseFloat(els.paramDenoise.value),
     postH: parseFloat(els.paramPost.value),
+    adaptivePost: true,
+    noiseThreshold: 0.03,
     r: 15,
     gammaBaseline: 0.45,
   };
+}
+
+// ---------------------------------------------------------------- Retinexformer (ONNX Runtime Web)
+
+function metricReflectIndex(i, len) {
+  if (len <= 1) return 0;
+  while (i < 0 || i >= len) {
+    if (i < 0) i = -i - 1;
+    if (i >= len) i = 2 * len - i - 1;
+  }
+  return i;
+}
+
+function metricsGaussianFilter(src, w, h, sigma) {
+  if (sigma <= 0.05) return new Float32Array(src);
+  const radius = Math.max(1, Math.ceil(sigma * 3));
+  const size = 2 * radius + 1;
+  const kernel = new Float32Array(size);
+  const s2 = 2 * sigma * sigma;
+  let ksum = 0;
+  for (let i = -radius; i <= radius; i++) {
+    const value = Math.exp(-(i * i) / s2);
+    kernel[i + radius] = value;
+    ksum += value;
+  }
+  for (let i = 0; i < size; i++) kernel[i] /= ksum;
+
+  const tmp = new Float32Array(w * h);
+  const dst = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      let acc = 0;
+      for (let k = -radius; k <= radius; k++) {
+        acc += src[row + metricReflectIndex(x + k, w)] * kernel[k + radius];
+      }
+      tmp[row + x] = acc;
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      let acc = 0;
+      for (let k = -radius; k <= radius; k++) {
+        acc += tmp[metricReflectIndex(y + k, h) * w + x] * kernel[k + radius];
+      }
+      dst[row + x] = acc;
+    }
+  }
+  return dst;
+}
+
+function computeOutputMetrics(img) {
+  const { w, h, r, g, b } = img;
+  const n = w * h;
+  const y = new Float32Array(n);
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    y[i] = r[i] * 0.299 + g[i] * 0.587 + b[i] * 0.114;
+    sum += y[i];
+  }
+  const brightness = sum / n;
+
+  const smooth = metricsGaussianFilter(y, w, h, 1.0);
+  const bins = 2048;
+  const hist = new Uint32Array(bins);
+  for (let i = 0; i < n; i++) {
+    const hp = Math.abs(y[i] - smooth[i]);
+    const idx = Math.min(bins - 1, Math.floor((hp / 0.5) * (bins - 1)));
+    hist[idx]++;
+  }
+  let acc = 0;
+  let median = 0;
+  for (let i = 0; i < bins; i++) {
+    acc += hist[i];
+    if (acc >= n * 0.5) {
+      median = (i / (bins - 1)) * 0.5;
+      break;
+    }
+  }
+  const noise = (median / 0.6745) * 1.4826;
+
+  let gradSum = 0;
+  for (let py = 0; py < h; py++) {
+    const y0 = Math.max(0, py - 1);
+    const y1 = Math.min(h - 1, py + 1);
+    const dyDiv = py === 0 || py === h - 1 ? 1 : 2;
+    for (let px = 0; px < w; px++) {
+      const x0 = Math.max(0, px - 1);
+      const x1 = Math.min(w - 1, px + 1);
+      const dxDiv = px === 0 || px === w - 1 ? 1 : 2;
+      const gx = (y[py * w + x1] - y[py * w + x0]) / dxDiv;
+      const gy = (y[y1 * w + px] - y[y0 * w + px]) / dyDiv;
+      gradSum += Math.sqrt(gx * gx + gy * gy);
+    }
+  }
+  return { brightness, noise, grad: gradSum / n };
+}
+
+function planarToRGBA(img) {
+  const { w, h, r, g, b } = img;
+  const n = w * h;
+  const rgba = new Uint8ClampedArray(n * 4);
+  for (let i = 0, j = 0; i < n; i++, j += 4) {
+    rgba[j] = Math.round(Math.max(0, Math.min(1, r[i])) * 255);
+    rgba[j + 1] = Math.round(Math.max(0, Math.min(1, g[i])) * 255);
+    rgba[j + 2] = Math.round(Math.max(0, Math.min(1, b[i])) * 255);
+    rgba[j + 3] = 255;
+  }
+  return rgba;
+}
+
+function retinexformerSession() {
+  if (state.rfSession) return Promise.resolve(state.rfSession);
+  if (state.rfSessionPromise) return state.rfSessionPromise;
+
+  state.rfSessionPromise = (async () => {
+    if (location.protocol === "file:") {
+      throw new Error("浏览器不允许 file:// 加载模型，请通过 HTTP(S) 地址打开工作台");
+    }
+    if (typeof ort === "undefined") {
+      throw new Error("ONNX Runtime Web 未加载");
+    }
+    ort.env.logLevel = "error";
+    ort.env.wasm.wasmPaths = new URL("vendor/onnxruntime/", document.baseURI).href;
+    ort.env.wasm.numThreads = window.crossOriginIsolated
+      ? Math.min(4, navigator.hardwareConcurrency || 1)
+      : 1;
+    ort.env.wasm.proxy = true;
+
+    const response = await fetch(new URL("models/retinexformer.onnx", document.baseURI));
+    if (!response.ok) {
+      throw new Error(`模型文件加载失败（HTTP ${response.status}）`);
+    }
+    const model = await response.arrayBuffer();
+    state.rfSession = await ort.InferenceSession.create(model, {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "all",
+    });
+    return state.rfSession;
+  })();
+
+  state.rfSessionPromise.catch(() => {
+    state.rfSessionPromise = null;
+  });
+  return state.rfSessionPromise;
+}
+
+async function inferRetinexformer(session, inputObj) {
+  const { rgba, w, h } = inputObj;
+  // Python's (-h) % 4 is always non-negative; JavaScript's remainder keeps
+  // the negative sign, so compute the right/bottom padding explicitly.
+  const padH = (4 - (h % 4)) % 4;
+  const padW = (4 - (w % 4)) % 4;
+  const H = h + padH;
+  const W = w + padW;
+  const plane = H * W;
+  const input = new Float32Array(3 * plane);
+
+  // Reflect-pad bottom/right to a multiple of 4, matching retinexformer_torch.py.
+  for (let c = 0; c < 3; c++) {
+    const base = c * plane;
+    for (let y = 0; y < H; y++) {
+      const sy = y < h ? y : h - 1 - Math.abs((h - 1) - y);
+      for (let x = 0; x < W; x++) {
+        const sx = x < w ? x : w - 1 - Math.abs((w - 1) - x);
+        input[base + y * W + x] = rgba[(sy * w + sx) * 4 + c] / 255;
+      }
+    }
+  }
+
+  const tensor = new ort.Tensor("float32", input, [1, 3, H, W]);
+  const outputs = await session.run({ input: tensor });
+  const outputTensor = outputs.output || Object.values(outputs)[0];
+  const data = outputTensor.data;
+  const expectedDims = [1, 3, H, W].join("x");
+  const actualDims = Array.isArray(outputTensor.dims) ? outputTensor.dims.join("x") : "unknown";
+  if (actualDims !== expectedDims || data.length !== 3 * plane) {
+    throw new Error(`模型输出尺寸异常（期望 ${expectedDims}，实际 ${actualDims}）`);
+  }
+  for (let i = 0; i < data.length; i++) {
+    if (!Number.isFinite(data[i])) {
+      throw new Error("模型输出包含 NaN 或 Inf 等无效数值，未纳入结果");
+    }
+  }
+  const n = w * h;
+  const r = new Float32Array(n);
+  const g = new Float32Array(n);
+  const b = new Float32Array(n);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const di = y * w + x;
+      const si = y * W + x;
+      r[di] = Math.max(0, Math.min(1, data[si]));
+      g[di] = Math.max(0, Math.min(1, data[plane + si]));
+      b[di] = Math.max(0, Math.min(1, data[2 * plane + si]));
+    }
+  }
+  return { r, g, b, w, h };
+}
+
+function runRetinexformerJob(inputObj, jobId) {
+  // ONNX Runtime runs one inference at a time. A newer request waits for the
+  // in-flight run; stale queued requests return before touching the canvases.
+  state.rfQueue = state.rfQueue.catch(() => {}).then(() =>
+    executeRetinexformerJob(inputObj, jobId)
+  );
+  return state.rfQueue;
+}
+
+async function executeRetinexformerJob(inputObj, jobId) {
+  if (jobId !== state.jobId) return;
+  const loading = document.getElementById("loading-retinexformer");
+  if (loading) loading.textContent = state.rfSession ? "推理中..." : "加载模型中...";
+  try {
+    const started = performance.now();
+    const session = await retinexformerSession();
+    if (jobId !== state.jobId) return;
+    if (loading) loading.textContent = "推理中...";
+    const output = await inferRetinexformer(session, inputObj);
+    if (jobId !== state.jobId) return;
+    state.rfFinished = true;
+    recordMethodResult("retinexformer", {
+      rgba: planarToRGBA(output),
+      w: output.w,
+      h: output.h,
+      metrics: computeOutputMetrics(output),
+      elapsedMs: Math.round(performance.now() - started),
+    });
+    maybeFinish();
+  } catch (err) {
+    if (jobId !== state.jobId) return;
+    state.rfFinished = true;
+    markMethodError("retinexformer", err?.message || String(err));
+    maybeFinish();
+  }
 }
 
 function resizeSourceToRGBA(source, maxSide) {
@@ -226,6 +528,9 @@ function runPipelineOnInput(inputObj, label) {
   closeCompareModal();
   state.inputLabel = label;
   state.currentInput = inputObj;
+  state.errors = {};
+  state.workerFinished = false;
+  state.rfFinished = false;
   state.results = {
     input: { rgba: inputObj.rgba, w: inputObj.w, h: inputObj.h, metrics: null, elapsedMs: 0 },
   };
@@ -238,7 +543,11 @@ function runPipelineOnInput(inputObj, label) {
   for (const m of METHODS) {
     if (m.isInput) continue;
     const ld = document.getElementById(`loading-${m.key}`);
-    if (ld) ld.hidden = false;
+    if (ld) {
+      ld.hidden = false;
+      ld.textContent = "计算中...";
+      ld.title = "";
+    }
     const canvas = document.getElementById(`canvas-${m.key}`);
     canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
     document.getElementById(`metrics-${m.key}`).innerHTML = formatMetricsHTML(null);
@@ -255,7 +564,7 @@ function runPipelineOnInput(inputObj, label) {
 
   state.jobId += 1;
   const jobId = state.jobId;
-  setStatus("正在计算 6 种增强方法...", true);
+  setStatus(`正在计算 ${TOTAL_METHODS} 种增强方法...`, true);
 
   const bufCopy = new Uint8ClampedArray(inputObj.rgba);
   postJob(
@@ -269,6 +578,68 @@ function runPipelineOnInput(inputObj, label) {
     },
     [bufCopy.buffer]
   );
+  runRetinexformerJob(inputObj, jobId);
+}
+
+function finishedMethodCount() {
+  return Object.keys(state.results).filter((key) => key !== "input").length +
+    Object.keys(state.errors).length;
+}
+
+function recordMethodResult(key, rec) {
+  const metricsValid = rec.metrics && ["brightness", "noise", "grad"]
+    .every((name) => Number.isFinite(rec.metrics[name]));
+  if (!metricsValid) {
+    markMethodError(key, "输出包含 NaN 或 Inf 等无效数值，未纳入结果");
+    return;
+  }
+  state.results[key] = rec;
+  delete state.errors[key];
+  drawToCanvas(document.getElementById(`canvas-${key}`), rec.rgba, rec.w, rec.h);
+  const loading = document.getElementById(`loading-${key}`);
+  if (loading) {
+    loading.hidden = true;
+    loading.textContent = "计算中...";
+    loading.title = "";
+  }
+  document.getElementById(`metrics-${key}`).innerHTML = formatMetricsHTML(rec.metrics);
+  document.getElementById(`time-${key}`).textContent = `${rec.elapsedMs} ms`;
+  if (key === "ours") {
+    els.btnDownloadOurs.disabled = false;
+  }
+  const done = finishedMethodCount();
+  if (done < TOTAL_METHODS) {
+    setStatus(`已完成 ${done} / ${TOTAL_METHODS} 种方法...`, true);
+  }
+  renderMetricsTable();
+}
+
+function markMethodError(key, message) {
+  state.errors[key] = message;
+  delete state.results[key];
+  const loading = document.getElementById(`loading-${key}`);
+  if (loading) {
+    loading.hidden = false;
+    loading.textContent = "模型不可用";
+    loading.title = message;
+  }
+  document.getElementById(`time-${key}`).textContent = "不可用";
+  document.getElementById(`metrics-${key}`).innerHTML = formatMetricsHTML(null);
+  renderMetricsTable();
+}
+
+function maybeFinish() {
+  if (!state.workerFinished || !state.rfFinished) return;
+  const failures = Object.entries(state.errors);
+  if (failures.length) {
+    const detail = failures.map(([key, message]) => {
+      const method = METHODS.find((item) => item.key === key);
+      return `${method ? method.title : key}：${message}`;
+    }).join("；");
+    setStatus(`已完成 ${TOTAL_METHODS - failures.length} / ${TOTAL_METHODS} 种方法；${detail}`, false);
+  } else {
+    setStatus(`全部 ${TOTAL_METHODS} 种方法计算完成，点击任意结果可滑动对比`, false);
+  }
 }
 
 function handleWorkerMessage(e) {
@@ -289,29 +660,19 @@ function handleWorkerMessage(e) {
   }
 
   if (msg.type === "methodDone") {
-    state.results[msg.key] = {
+    recordMethodResult(msg.key, {
       rgba: msg.rgba,
       w: msg.w,
       h: msg.h,
       metrics: msg.metrics,
       elapsedMs: msg.elapsedMs,
-    };
-    drawToCanvas(document.getElementById(`canvas-${msg.key}`), msg.rgba, msg.w, msg.h);
-    const ld = document.getElementById(`loading-${msg.key}`);
-    if (ld) ld.hidden = true;
-    document.getElementById(`metrics-${msg.key}`).innerHTML = formatMetricsHTML(msg.metrics);
-    document.getElementById(`time-${msg.key}`).textContent = `${msg.elapsedMs} ms`;
-    if (msg.key === "ours") {
-      els.btnDownloadOurs.disabled = false;
-    }
-    const doneCount = Object.keys(state.results).length - 1;
-    setStatus(`已完成 ${doneCount} / 6 种方法...`, true);
-    renderMetricsTable();
+    });
     return;
   }
 
   if (msg.type === "allDone") {
-    setStatus("全部 6 种方法计算完成，点击任意结果可滑动对比", false);
+    state.workerFinished = true;
+    maybeFinish();
   }
 }
 
