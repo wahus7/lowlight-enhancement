@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Build the browser model assets from the course project's inference files.
 
-Usage (from the workbench repository root):
+Usage (from the workbench repository root, after project version (2) is in
+the adjacent project folder):
 
     python tools/export_models.py \
-        --lowlight-dir "../低照度图像增强_工程文件 (1)/lowlight"
+        --lowlight-dir "../低照度图像增强_工程文件 (2)/lowlight"
 
 Requirements:
     Zero-DCE++ export: numpy
@@ -14,6 +15,8 @@ The generated files are committed so the website itself needs neither Python
 nor PyTorch:
     models/zerodcepp_weights.js  base64 Float32 weights consumed by worker.js
     models/retinexformer.onnx    dynamic-shape ONNX graph consumed by ORT Web
+    models/retinexformer_ft_l1.onnx      500-pair fine-tuned, plain L1
+    models/retinexformer_ft_dark_l1.onnx 500-pair fine-tuned, dark-weighted L1
 """
 
 from __future__ import annotations
@@ -30,6 +33,18 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 MODELS = ROOT / "models"
+
+RETINEXFORMER_EXPORTS = {
+    "official": ("LOL_v1.pth", "retinexformer.onnx"),
+    "ft-l1": (
+        "retinexformer_finetuned500_l1.pth",
+        "retinexformer_ft_l1.onnx",
+    ),
+    "ft-dark-l1": (
+        "retinexformer_finetuned500_dark_l1.pth",
+        "retinexformer_ft_dark_l1.onnx",
+    ),
+}
 
 
 def export_zerodcepp(lowlight: Path) -> Path:
@@ -60,9 +75,10 @@ def export_zerodcepp(lowlight: Path) -> Path:
     return out
 
 
-def export_retinexformer(lowlight: Path) -> Path:
+def export_retinexformer(lowlight: Path, export_key: str = "official") -> Path:
     import torch
 
+    checkpoint_name, output_name = RETINEXFORMER_EXPORTS[export_key]
     sys.path.insert(0, str(lowlight / "vendor"))
     arch_path = lowlight / "vendor" / "rf_arch" / "RetinexFormer_arch.py"
     spec = importlib.util.spec_from_file_location("retinexformer_export_arch", arch_path)
@@ -70,7 +86,7 @@ def export_retinexformer(lowlight: Path) -> Path:
     spec.loader.exec_module(arch)
 
     state = torch.load(
-        lowlight / "weights" / "LOL_v1.pth",
+        lowlight / "weights" / checkpoint_name,
         map_location="cpu",
         weights_only=True,
     )
@@ -89,7 +105,7 @@ def export_retinexformer(lowlight: Path) -> Path:
     model.load_state_dict(state, strict=True)
     model.eval()
 
-    out = MODELS / "retinexformer.onnx"
+    out = MODELS / output_name
     example = torch.zeros(1, 3, 64, 96, dtype=torch.float32)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=DeprecationWarning)
@@ -107,7 +123,10 @@ def export_retinexformer(lowlight: Path) -> Path:
             do_constant_folding=True,
             dynamo=False,
         )
-    print(f"wrote {out.relative_to(ROOT)}: {out.stat().st_size} bytes")
+    print(
+        f"wrote {out.relative_to(ROOT)} from {checkpoint_name}: "
+        f"{out.stat().st_size} bytes"
+    )
     return out
 
 
@@ -119,14 +138,21 @@ def main() -> None:
         required=True,
         help="path to the new project version's lowlight/ directory",
     )
-    parser.add_argument("--only", choices=["all", "zdpp", "rf"], default="all")
+    parser.add_argument(
+        "--only",
+        choices=["all", "zdpp", *RETINEXFORMER_EXPORTS],
+        default="all",
+    )
     args = parser.parse_args()
     lowlight = args.lowlight_dir.resolve()
     MODELS.mkdir(exist_ok=True)
     if args.only in ("all", "zdpp"):
         export_zerodcepp(lowlight)
-    if args.only in ("all", "rf"):
-        export_retinexformer(lowlight)
+    if args.only == "all":
+        for export_key in RETINEXFORMER_EXPORTS:
+            export_retinexformer(lowlight, export_key)
+    elif args.only in RETINEXFORMER_EXPORTS:
+        export_retinexformer(lowlight, args.only)
 
 
 if __name__ == "__main__":

@@ -32,6 +32,36 @@ const METHODS = [
 
 const TOTAL_METHODS = METHODS.filter((method) => !method.isInput).length;
 
+const RETINEXFORMER_CONFIGS = {
+  official: {
+    title: "官方预训练 Retinexformer",
+    badge: "官方模型",
+    url: "models/retinexformer.onnx",
+    description: "仅使用官方 LOL_v1 权重，与主对比中的 Retinexformer 相同。",
+  },
+  ft_l1: {
+    title: "500 对微调 · 普通 L1",
+    badge: "L1 微调",
+    url: "models/retinexformer_ft_l1.onnx",
+    description: "使用 500 对合成数据微调的普通 L1 权重（20 epoch）。",
+  },
+  ft_dark_l1: {
+    title: "500 对微调 · 暗部加权 L1",
+    badge: "暗部加权 L1",
+    url: "models/retinexformer_ft_dark_l1.onnx",
+    description: "使用暗部加权 L1 权重，暗部权重为 1 + 2 × (1 − 参考亮度)。",
+  },
+};
+
+const EXPLORE_MODES = [
+  { key: "official", label: "官方", hint: "官方预训练权重" },
+  { key: "ft_l1", label: "L1 微调", hint: "500 对合成微调" },
+  { key: "ft_dark_l1", label: "暗部加权 L1", hint: "暗部加权损失" },
+  { key: "gated", label: "噪声门控", hint: "输入噪声阈值 0.03" },
+];
+
+const EXPLORE_NOISE_THRESHOLD = 0.03;
+
 const state = {
   worker: null,
   jobId: 0,
@@ -47,9 +77,23 @@ const state = {
   errors: {},
   workerFinished: false,
   rfFinished: false,
-  rfSession: null,
-  rfSessionPromise: null,
+  rfSessions: {},
+  rfSessionPromises: {},
+  ortConfigured: false,
   rfQueue: Promise.resolve(),
+  inputMetricWaiters: [],
+  explore: {
+    open: false,
+    mode: "official",
+    requestId: 0,
+    jobId: null,
+    running: false,
+    result: null,
+    error: "",
+    loadingText: "",
+    dirty: true,
+    cache: {},
+  },
 };
 
 const els = {
@@ -84,6 +128,19 @@ const els = {
   splitDivider: document.getElementById("splitDivider"),
   splitTagRight: document.getElementById("splitTagRight"),
   splitRange: document.getElementById("splitRange"),
+  exploreDetails: null,
+  exploreModes: null,
+  exploreRun: null,
+  exploreDownload: null,
+  exploreCanvas: null,
+  exploreEmpty: null,
+  exploreLoading: null,
+  exploreModelTitle: null,
+  exploreBadge: null,
+  exploreDescription: null,
+  exploreMetrics: null,
+  exploreRuntime: null,
+  exploreHint: null,
 };
 
 function initIcons() {
@@ -179,6 +236,73 @@ function createMethodCard(m) {
   return card;
 }
 
+function createExplorePanel() {
+  const panel = document.createElement("details");
+  panel.id = "finetuneExplore";
+  panel.className = "explore-panel";
+  const modeButtons = EXPLORE_MODES.map((mode) => `
+    <button
+      type="button"
+      class="explore-mode-btn${mode.key === state.explore.mode ? " active" : ""}"
+      data-explore-mode="${mode.key}"
+      aria-pressed="${mode.key === state.explore.mode ? "true" : "false"}"
+      title="${mode.hint}"
+    >${mode.label}</button>
+  `).join("");
+
+  panel.innerHTML = `
+    <summary class="explore-summary">
+      <span class="explore-summary-title">
+        <span>微调探索</span>
+        <span class="tag tag-explore">500 对合成数据</span>
+      </span>
+      <span class="muted explore-summary-hint">默认折叠 · 展开后按需加载两个微调模型</span>
+    </summary>
+    <div class="explore-body">
+      <p class="explore-warning">
+        <strong>范围提示：</strong>合成域探索；部分训练、验证图源与原基准重复，结果不代表真实夜景泛化。
+      </p>
+      <div class="explore-controls">
+        <div class="explore-modes" id="exploreModes" role="group" aria-label="选择微调探索模型">
+          ${modeButtons}
+        </div>
+        <div class="explore-actions">
+          <button id="btnExploreRun" class="btn btn-primary" type="button">
+            <i data-lucide="refresh-cw"></i>
+            <span>运行探索</span>
+          </button>
+          <button id="btnExploreDownload" class="btn btn-secondary" type="button" disabled>
+            <i data-lucide="download"></i>
+            <span>下载结果</span>
+          </button>
+        </div>
+      </div>
+      <div class="explore-stage">
+        <div class="explore-preview">
+          <canvas id="exploreCanvas" aria-label="微调探索输出预览"></canvas>
+          <div class="explore-empty" id="exploreEmpty">展开面板后按需运行当前模型</div>
+          <div class="explore-loading" id="exploreLoading" hidden>加载模型中...</div>
+        </div>
+        <div class="explore-meta">
+          <div class="explore-meta-head">
+            <h3 id="exploreModelTitle">官方预训练 Retinexformer</h3>
+            <span class="tag tag-explore" id="exploreBadge">官方模型</span>
+          </div>
+          <p class="explore-description" id="exploreDescription"></p>
+          <div class="explore-metrics" id="exploreMetrics">
+            <span>亮度 <b>-</b></span>
+            <span>噪声 <b>-</b></span>
+            <span>梯度 <b>-</b></span>
+          </div>
+          <p class="explore-runtime" id="exploreRuntime">尚未运行</p>
+          <p class="explore-hint" id="exploreHint" role="status" aria-live="polite"></p>
+        </div>
+      </div>
+    </div>
+  `;
+  return panel;
+}
+
 function buildCards() {
   els.resultsRoot.innerHTML = "";
 
@@ -206,8 +330,26 @@ function buildCards() {
     grid.className = "grid";
     for (const method of items) grid.appendChild(createMethodCard(method));
     section.append(head, grid);
+    if (group.key === "neural") {
+      const explorePanel = createExplorePanel();
+      section.appendChild(explorePanel);
+      els.exploreDetails = explorePanel;
+      els.exploreModes = explorePanel.querySelector("#exploreModes");
+      els.exploreRun = explorePanel.querySelector("#btnExploreRun");
+      els.exploreDownload = explorePanel.querySelector("#btnExploreDownload");
+      els.exploreCanvas = explorePanel.querySelector("#exploreCanvas");
+      els.exploreEmpty = explorePanel.querySelector("#exploreEmpty");
+      els.exploreLoading = explorePanel.querySelector("#exploreLoading");
+      els.exploreModelTitle = explorePanel.querySelector("#exploreModelTitle");
+      els.exploreBadge = explorePanel.querySelector("#exploreBadge");
+      els.exploreDescription = explorePanel.querySelector("#exploreDescription");
+      els.exploreMetrics = explorePanel.querySelector("#exploreMetrics");
+      els.exploreRuntime = explorePanel.querySelector("#exploreRuntime");
+      els.exploreHint = explorePanel.querySelector("#exploreHint");
+    }
     els.resultsRoot.appendChild(section);
   }
+  renderExplore();
   initIcons();
 }
 
@@ -382,40 +524,50 @@ function planarToRGBA(img) {
   return rgba;
 }
 
-function retinexformerSession() {
-  if (state.rfSession) return Promise.resolve(state.rfSession);
-  if (state.rfSessionPromise) return state.rfSessionPromise;
+function configureOrtEnvironment() {
+  if (state.ortConfigured) return;
+  if (typeof ort === "undefined") {
+    throw new Error("ONNX Runtime Web 未加载");
+  }
+  ort.env.logLevel = "error";
+  ort.env.wasm.wasmPaths = new URL("vendor/onnxruntime/", document.baseURI).href;
+  ort.env.wasm.numThreads = window.crossOriginIsolated
+    ? Math.min(4, navigator.hardwareConcurrency || 1)
+    : 1;
+  ort.env.wasm.proxy = true;
+  state.ortConfigured = true;
+}
 
-  state.rfSessionPromise = (async () => {
+function retinexformerSession(modelKey = "official") {
+  const config = RETINEXFORMER_CONFIGS[modelKey];
+  if (!config) return Promise.reject(new Error(`未知模型：${modelKey}`));
+  if (state.rfSessions[modelKey]) return Promise.resolve(state.rfSessions[modelKey]);
+  if (state.rfSessionPromises[modelKey]) return state.rfSessionPromises[modelKey];
+
+  const promise = (async () => {
     if (location.protocol === "file:") {
       throw new Error("浏览器不允许 file:// 加载模型，请通过 HTTP(S) 地址打开工作台");
     }
-    if (typeof ort === "undefined") {
-      throw new Error("ONNX Runtime Web 未加载");
-    }
-    ort.env.logLevel = "error";
-    ort.env.wasm.wasmPaths = new URL("vendor/onnxruntime/", document.baseURI).href;
-    ort.env.wasm.numThreads = window.crossOriginIsolated
-      ? Math.min(4, navigator.hardwareConcurrency || 1)
-      : 1;
-    ort.env.wasm.proxy = true;
-
-    const response = await fetch(new URL("models/retinexformer.onnx", document.baseURI));
+    configureOrtEnvironment();
+    const response = await fetch(new URL(config.url, document.baseURI));
     if (!response.ok) {
-      throw new Error(`模型文件加载失败（HTTP ${response.status}）`);
+      throw new Error(`${config.title} 模型文件加载失败（HTTP ${response.status}）`);
     }
     const model = await response.arrayBuffer();
-    state.rfSession = await ort.InferenceSession.create(model, {
+    const session = await ort.InferenceSession.create(model, {
       executionProviders: ["wasm"],
       graphOptimizationLevel: "all",
     });
-    return state.rfSession;
+    state.rfSessions[modelKey] = session;
+    return session;
   })();
-
-  state.rfSessionPromise.catch(() => {
-    state.rfSessionPromise = null;
+  state.rfSessionPromises[modelKey] = promise;
+  promise.catch(() => {
+    if (state.rfSessionPromises[modelKey] === promise) {
+      state.rfSessionPromises[modelKey] = null;
+    }
   });
-  return state.rfSessionPromise;
+  return promise;
 }
 
 async function inferRetinexformer(session, inputObj) {
@@ -471,19 +623,22 @@ async function inferRetinexformer(session, inputObj) {
   return { r, g, b, w, h };
 }
 
+function enqueueRetinexformer(task) {
+  // ONNX Runtime runs one inference at a time across main cards and the
+  // on-demand exploration panel. A rejected task must not poison the queue.
+  const run = state.rfQueue.catch(() => {}).then(task);
+  state.rfQueue = run.catch(() => {});
+  return run;
+}
+
 function runRetinexformerJob(inputObj, jobId) {
-  // ONNX Runtime runs one inference at a time. A newer request waits for the
-  // in-flight run; stale queued requests return before touching the canvases.
-  state.rfQueue = state.rfQueue.catch(() => {}).then(() =>
-    executeRetinexformerJob(inputObj, jobId)
-  );
-  return state.rfQueue;
+  return enqueueRetinexformer(() => executeRetinexformerJob(inputObj, jobId));
 }
 
 async function executeRetinexformerJob(inputObj, jobId) {
   if (jobId !== state.jobId) return;
   const loading = document.getElementById("loading-retinexformer");
-  if (loading) loading.textContent = state.rfSession ? "推理中..." : "加载模型中...";
+  if (loading) loading.textContent = state.rfSessions.official ? "推理中..." : "加载模型中...";
   try {
     const started = performance.now();
     const session = await retinexformerSession();
@@ -508,6 +663,237 @@ async function executeRetinexformerJob(inputObj, jobId) {
   }
 }
 
+// ---------------------------------------------------------------- Fine-tune exploration (lazy, on demand)
+
+function exploreSelection(modeKey) {
+  if (modeKey === "gated") {
+    return {
+      title: "噪声门控（官方 + L1 微调）",
+      badge: "阈值 0.03",
+      description: "输入噪声低于 0.03 时使用官方模型；不低于 0.03 时使用普通 L1 微调模型。",
+    };
+  }
+  const config = RETINEXFORMER_CONFIGS[modeKey] || RETINEXFORMER_CONFIGS.official;
+  return {
+    title: config.title,
+    badge: config.badge,
+    description: config.description,
+  };
+}
+
+function clearCanvas(canvas) {
+  if (canvas) canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+}
+
+function renderExplore() {
+  if (!els.exploreDetails) return;
+  const ex = state.explore;
+  const selection = exploreSelection(ex.mode);
+  const rec = ex.result;
+
+  els.exploreModes.querySelectorAll("[data-explore-mode]").forEach((button) => {
+    const active = button.dataset.exploreMode === ex.mode;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", active ? "true" : "false");
+    button.disabled = ex.running;
+  });
+  els.exploreRun.disabled = ex.running || !state.currentInput;
+  els.exploreRun.querySelector("span").textContent = ex.running ? "运行中..." : "运行探索";
+  els.exploreDownload.disabled = ex.running || !rec;
+
+  els.exploreModelTitle.textContent = selection.title;
+  els.exploreBadge.textContent = selection.badge;
+  els.exploreDescription.textContent = selection.description;
+  els.exploreHint.classList.remove("is-error");
+
+  if (ex.running) {
+    clearCanvas(els.exploreCanvas);
+    els.exploreEmpty.hidden = true;
+    els.exploreLoading.hidden = false;
+    els.exploreLoading.textContent = ex.loadingText || "准备模型...";
+    els.exploreMetrics.innerHTML = formatMetricsHTML(null);
+    els.exploreRuntime.textContent = "正在运行探索模型...";
+    els.exploreHint.textContent = ex.loadingText || "正在准备模型...";
+    return;
+  }
+
+  if (ex.error) {
+    clearCanvas(els.exploreCanvas);
+    els.exploreEmpty.hidden = false;
+    els.exploreEmpty.textContent = "本次探索未得到有效结果";
+    els.exploreLoading.hidden = true;
+    els.exploreMetrics.innerHTML = formatMetricsHTML(null);
+    els.exploreRuntime.textContent = "不可用";
+    els.exploreBadge.textContent = "运行失败";
+    els.exploreHint.textContent = ex.error;
+    els.exploreHint.classList.add("is-error");
+    return;
+  }
+
+  if (!rec) {
+    clearCanvas(els.exploreCanvas);
+    els.exploreLoading.hidden = true;
+    els.exploreEmpty.hidden = false;
+    els.exploreEmpty.textContent = ex.dirty
+      ? "图片或参数已更新，点击“运行探索”重新计算"
+      : "展开面板后按需运行当前模型";
+    els.exploreMetrics.innerHTML = formatMetricsHTML(null);
+    els.exploreRuntime.textContent = "尚未运行";
+    els.exploreHint.textContent = ex.dirty
+      ? "输入已更新；点击“运行探索”加载当前选择。"
+      : "模型按需加载；官方结果复用主对比，两个微调模型只在选中时下载。";
+    return;
+  }
+
+  drawToCanvas(els.exploreCanvas, rec.rgba, rec.w, rec.h);
+  els.exploreEmpty.hidden = true;
+  els.exploreLoading.hidden = true;
+  els.exploreMetrics.innerHTML = formatMetricsHTML(rec.metrics);
+  els.exploreRuntime.textContent = `本次耗时 ${rec.elapsedMs} ms · 计算尺寸 ${rec.w}×${rec.h}`;
+
+  if (rec.mode === "gated") {
+    const useFineTuned = rec.targetModel === "ft_l1";
+    const threshold = EXPLORE_NOISE_THRESHOLD.toFixed(3);
+    els.exploreBadge.textContent = useFineTuned ? "使用 L1 微调" : "使用官方模型";
+    els.exploreDescription.textContent =
+      `输入噪声 ${rec.inputNoise.toFixed(4)} ${useFineTuned ? "≥" : "<"} ${threshold}，` +
+      `本次使用${useFineTuned ? "普通 L1 微调模型" : "官方预训练模型"}。`;
+    els.exploreHint.textContent = "门控只切换模型，不会改变输入或融合两个模型的输出。";
+  } else {
+    els.exploreHint.textContent = "结果仅保留在当前页面；切换图片或点击重新计算后需再次运行探索。";
+  }
+}
+
+function setExploreLoading(text) {
+  state.explore.loadingText = text;
+  if (state.explore.running) renderExplore();
+}
+
+function invalidateExplore() {
+  const ex = state.explore;
+  ex.requestId += 1;
+  ex.jobId = null;
+  ex.running = false;
+  ex.result = null;
+  ex.error = "";
+  ex.loadingText = "";
+  ex.dirty = true;
+  ex.cache = {};
+  for (const waiter of state.inputMetricWaiters.splice(0)) waiter.resolve(null);
+  renderExplore();
+}
+
+function waitForInputNoise(jobId) {
+  const metrics = state.results.input?.metrics;
+  if (metrics && Number.isFinite(metrics.noise)) return Promise.resolve(metrics.noise);
+  return new Promise((resolve) => {
+    state.inputMetricWaiters.push({ jobId, resolve });
+  });
+}
+
+function downloadExploreResult() {
+  const rec = state.explore.result;
+  if (!rec) return;
+  const canvas = document.createElement("canvas");
+  drawToCanvas(canvas, rec.rgba, rec.w, rec.h);
+  const link = document.createElement("a");
+  const base = (state.sourceName || "image").replace(/\.[^.]+$/, "");
+  link.download = `${base}_explore_${rec.targetModel}.png`;
+  link.href = canvas.toDataURL("image/png");
+  link.click();
+}
+
+async function runExplore(modeKey = state.explore.mode) {
+  if (!state.currentInput) return;
+  const ex = state.explore;
+  const mode = EXPLORE_MODES.some((item) => item.key === modeKey) ? modeKey : "official";
+  const inputObj = state.currentInput;
+  const jobId = state.jobId;
+  const requestId = ++ex.requestId;
+  const isCurrent = () => requestId === ex.requestId && jobId === state.jobId;
+  const started = performance.now();
+
+  ex.mode = mode;
+  ex.jobId = jobId;
+  ex.running = true;
+  ex.result = null;
+  ex.error = "";
+  ex.dirty = false;
+  ex.loadingText = "正在确定模型...";
+  renderExplore();
+
+  try {
+    let inputNoise = null;
+    let targetModel = mode === "gated" ? null : mode;
+
+    if (mode === "gated") {
+      ex.loadingText = "正在读取输入噪声估计...";
+      renderExplore();
+      inputNoise = await waitForInputNoise(jobId);
+      if (!isCurrent()) return;
+      if (!Number.isFinite(inputNoise)) throw new Error("尚未得到有效的输入噪声估计");
+      targetModel = inputNoise >= EXPLORE_NOISE_THRESHOLD ? "ft_l1" : "official";
+    }
+
+    let rec = null;
+    if (targetModel === "official") {
+      if (!state.results.retinexformer && !state.rfFinished) {
+        setExploreLoading("等待官方模型的推理结果...");
+        await state.rfQueue;
+        if (!isCurrent()) return;
+      }
+      rec = state.results.retinexformer || null;
+      if (!rec && state.errors.retinexformer) {
+        throw new Error(state.errors.retinexformer);
+      }
+    } else {
+      rec = ex.cache[targetModel] || null;
+    }
+
+    if (!rec) {
+      const fineTuned = targetModel !== "official";
+      if (!state.rfSessions[targetModel]) {
+        setExploreLoading(fineTuned ? "正在加载微调模型..." : "正在加载官方模型...");
+      } else {
+        setExploreLoading("等待推理队列...");
+      }
+      const output = await enqueueRetinexformer(async () => {
+        if (!isCurrent()) return null;
+        const session = await retinexformerSession(targetModel);
+        if (!isCurrent()) return null;
+        setExploreLoading("正在推理...");
+        return inferRetinexformer(session, inputObj);
+      });
+      if (!isCurrent() || !output) return;
+      rec = {
+        rgba: planarToRGBA(output),
+        w: output.w,
+        h: output.h,
+        metrics: computeOutputMetrics(output),
+        elapsedMs: Math.round(performance.now() - started),
+      };
+      ex.cache[targetModel] = rec;
+    }
+
+    if (!isCurrent()) return;
+    ex.result = {
+      ...rec,
+      mode,
+      targetModel,
+      inputNoise,
+    };
+    ex.running = false;
+    ex.loadingText = "";
+    renderExplore();
+  } catch (err) {
+    if (!isCurrent()) return;
+    ex.running = false;
+    ex.loadingText = "";
+    ex.error = err?.message || String(err);
+    renderExplore();
+  }
+}
+
 function resizeSourceToRGBA(source, maxSide) {
   const sw = source.naturalWidth || source.width;
   const sh = source.naturalHeight || source.height;
@@ -528,6 +914,7 @@ function runPipelineOnInput(inputObj, label) {
   closeCompareModal();
   state.inputLabel = label;
   state.currentInput = inputObj;
+  invalidateExplore();
   state.errors = {};
   state.workerFinished = false;
   state.rfFinished = false;
@@ -654,6 +1041,9 @@ function handleWorkerMessage(e) {
 
   if (msg.type === "inputMetrics") {
     state.results.input.metrics = msg.metrics;
+    for (const waiter of state.inputMetricWaiters.splice(0)) {
+      waiter.resolve(waiter.jobId === state.jobId ? msg.metrics.noise : null);
+    }
     document.getElementById("metrics-input").innerHTML = formatMetricsHTML(msg.metrics);
     renderMetricsTable();
     return;
@@ -837,6 +1227,30 @@ function bindEvents() {
   });
 
   els.btnDownloadOurs.addEventListener("click", () => downloadResult("ours"));
+
+  els.exploreDetails.addEventListener("toggle", () => {
+    state.explore.open = els.exploreDetails.open;
+    if (
+      state.explore.open &&
+      state.currentInput &&
+      !state.explore.running &&
+      !state.explore.result
+    ) {
+      runExplore(state.explore.mode);
+    }
+  });
+
+  els.exploreModes.addEventListener("click", (e) => {
+    const button = e.target.closest("[data-explore-mode]");
+    if (!button || button.disabled) return;
+    runExplore(button.dataset.exploreMode);
+  });
+
+  els.exploreRun.addEventListener("click", () => {
+    if (state.currentInput) runExplore(state.explore.mode);
+  });
+
+  els.exploreDownload.addEventListener("click", downloadExploreResult);
 
   let dragDepth = 0;
   window.addEventListener("dragenter", (e) => {

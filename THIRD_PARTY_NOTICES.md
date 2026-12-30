@@ -27,8 +27,12 @@ Source: https://github.com/Li-Chongyi/Zero-DCE_extension
 ## Retinexformer
 
 `models/retinexformer.onnx` is an inference export of the official
-Retinexformer architecture and the supplied `LOL_v1.pth` checkpoint from the
-course project. See the upstream project and checkpoint terms before
-redistributing beyond this course workbench.
+Retinexformer architecture and the supplied official `LOL_v1.pth` checkpoint.
+`models/retinexformer_ft_l1.onnx` and
+`models/retinexformer_ft_dark_l1.onnx` are exports of the two 500-pair
+fine-tuned checkpoints supplied with project version `(2)`. They share the
+official architecture and are loaded only on demand for the exploratory panel.
+See the upstream project and checkpoint terms before redistributing beyond
+this course workbench.
 
 Source: https://github.com/caiyuanhao1998/Retinexformer
